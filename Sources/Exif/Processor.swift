@@ -24,6 +24,8 @@ final class FileEntry: ObservableObject, Identifiable {
     /// Shown under the name when the file was cleaned with a reservation (a PDF ExifTool cleaned
     /// but Exif couldn't write again from scratch).
     @Published var note: String?
+    /// The original as it was before cleaning in place, kept for Undo and Panic.
+    var backup: URL?
 
     init(url: URL) {
         self.url = url
@@ -34,6 +36,8 @@ final class FileEntry: ObservableObject, Identifiable {
 
     var isDone: Bool { status == .complete || status == .noMetadata || status == .error }
     var isExpandable: Bool { isDone }
+    /// Cleaning changed something on disk that Undo takes back.
+    var touched: Bool { backup != nil || (output != nil && output != url) }
     var wroteCopy: Bool { status == .complete && output != nil && output != url }
 }
 
@@ -66,6 +70,17 @@ final class AppModel: ObservableObject {
     @Published private(set) var elapsed = 0
     @Published var toast: String?
     @Published var dragActive = false
+    /// Panic was pressed: no new file starts, the run is undone once the files in flight finish.
+    @Published private(set) var stopping = false
+    /// Undo is putting files back (on a background thread).
+    @Published private(set) var restoring = false
+
+    /// What one drop or Open added: Undo takes the last one back, Panic every one of the run.
+    private struct Batch { let run: Int; var ids: [UUID] }
+    private var batches: [Batch] = []
+    /// A run lasts from the first file added while idle until the queue is empty again.
+    private var run = 0
+    private var cancel = CancelFlag()
 
     private var queue: [FileEntry] = []
     private var running = 0
@@ -84,13 +99,22 @@ final class AppModel: ObservableObject {
     var cleanedCount: Int { allFiles.filter { $0.outcome == .cleaned }.count }
     var tagsRemoved: Int { allFiles.reduce(0) { $0 + $1.removed } }
     var isProcessing: Bool { running > 0 || !queue.isEmpty }
+    /// Cleaning, or a dropped folder still being scanned: Panic is offered.
+    var isBusy: Bool { isProcessing || stopping || items.contains { if case .folder(let g) = $0 { g.scanning } else { false } } }
+    var canUndo: Bool { !isBusy && !restoring && !batches.isEmpty }
 
     /// Starts one ExifTool right after launch so the first file doesn't wait for Perl.
     func warmUp() { pool.warmUp() }
-    func shutdown() { pool.shutdown() }
+    func shutdown() {
+        pool.shutdown()
+        for f in allFiles { discardBackup(f) }
+    }
 
     func clear() {
-        guard !isProcessing else { return }
+        guard !isBusy, !restoring else { return }
+        // Cleared rows can't be undone any more: their backups go.
+        for f in allFiles { discardBackup(f) }
+        batches.removeAll()
         items.removeAll()
         elapsed = 0
         startedAt = nil
@@ -99,6 +123,9 @@ final class AppModel: ObservableObject {
     // MARK: Intake
 
     func add(_ urls: [URL]) {
+        guard !stopping, !restoring else { return }
+        if !isBusy { run += 1; cancel = CancelFlag() }
+        let firstNew = items.count
         var files: [FileEntry] = []
         var skipped = 0
         for url in urls {
@@ -117,6 +144,8 @@ final class AppModel: ObservableObject {
             }
         }
         if skipped > 0 { show(t("intake.unsupportedSkipped", ["count": skipped])) }
+        let ids = items[firstNew...].map(\.id)
+        if !ids.isEmpty { batches.append(Batch(run: run, ids: ids)) }
         enqueue(files)
     }
 
@@ -133,6 +162,10 @@ final class AppModel: ObservableObject {
             }
             found.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
             DispatchQueue.main.async {
+                // Undone or stopped while scanning: nothing to add.
+                guard !self.stopping, self.items.contains(where: { $0.id == group.id }) else {
+                    group.scanning = false; self.objectWillChange.send(); return
+                }
                 let files = found.map { FileEntry(url: $0) }
                 group.files = files
                 group.found = files.count
@@ -140,6 +173,7 @@ final class AppModel: ObservableObject {
                 if files.isEmpty, let i = self.items.firstIndex(where: { $0.id == group.id }) {
                     self.items.remove(at: i)
                     self.show(t("folder.supportedFiles", ["count": 0]))
+                    self.forget(group.id)
                 }
                 self.objectWillChange.send()
                 self.enqueue(files)
@@ -184,7 +218,7 @@ final class AppModel: ObservableObject {
             let f = queue.removeFirst()
             running += 1
             f.status = .reading
-            let job = Job(url: f.url, options: settings.options, copy: settings.saveAsCopy, removeXattrs: settings.removeXattrs)
+            let job = Job(url: f.url, options: settings.options, copy: settings.saveAsCopy, removeXattrs: settings.removeXattrs, cancel: cancel)
             pool.run(job) { [weak self] step in
                 DispatchQueue.main.async { MainActor.assumeIsolated { self?.apply(step, to: f) } }
             }
@@ -195,8 +229,9 @@ final class AppModel: ObservableObject {
             if let s = startedAt { elapsed = Int(Date().timeIntervalSince(s)) }
             startedAt = nil
             NSApp.dockTile.badgeLabel = nil
-            if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
+            if stopping { finishPanic() } else if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
         }
+        objectWillChange.send()
     }
 
     private func apply(_ step: Job.Step, to f: FileEntry) {
@@ -213,6 +248,7 @@ final class AppModel: ObservableObject {
             f.note = r.note
             f.outcome = r.outcome
             f.removed = r.removed
+            f.backup = r.backup
             switch r.outcome {
             case .alreadyClean: f.status = .noMetadata
             case .refused, .failed: f.status = .error
@@ -223,6 +259,124 @@ final class AppModel: ObservableObject {
             pump()
         }
     }
+
+    // MARK: Undo and Panic
+
+    /// ⌘Z or the back button: the last batch goes back as it was before cleaning (originals
+    /// restored, cleaned copies deleted) and leaves the list.
+    func undo() {
+        guard canUndo, let b = batches.popLast() else { return }
+        restoring = true
+        revert([b]) { n, failed in
+            self.remove(b)
+            self.restoring = false
+            self.show(failed > 0 ? t("undo.someFailed", ["count": failed]) : t("undo.done", ["count": n]))
+        }
+    }
+
+    /// Stops the run: queued files never start, the ones in flight finish (a file is never left
+    /// half written), then the whole run is undone.
+    func panic() {
+        guard isBusy, !stopping else { return }
+        stopping = true
+        cancel.set()
+        queue.removeAll()
+        if running == 0 { pump() } else { updateBadge() }
+    }
+
+    private func finishPanic() {
+        let mine = batches.filter { $0.run == run }
+        revert(mine) { n, failed in
+            for b in mine { self.remove(b) }
+            self.stopping = false
+            self.show(failed > 0 ? t("undo.someFailed", ["count": failed]) : t("panic.done", ["count": n]))
+        }
+    }
+
+    private func files(of b: Batch) -> [FileEntry] {
+        items.filter { b.ids.contains($0.id) }.flatMap { item -> [FileEntry] in
+            switch item { case .file(let f): [f]; case .folder(let g): g.files }
+        }
+    }
+
+    /// Puts every file of the batches back on a background thread, newest first (a file in a
+    /// batch twice gets its first backup, the true original, last), then reports how many were
+    /// changed and how many couldn't be put back.
+    private func revert(_ bs: [Batch], done: @escaping @MainActor (Int, Int) -> Void) {
+        let fs = bs.flatMap { files(of: $0) }
+        let n = fs.filter(\.touched).count
+        let jobs = fs.reversed().map { (url: $0.url, backup: $0.backup, output: $0.output) }
+        for f in fs { f.backup = nil }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failed = 0
+            for j in jobs where !Undo.revert(j.url, backup: j.backup, output: j.output) { failed += 1 }
+            for j in jobs { if let b = j.backup { Undo.discard(b) } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(n, failed) } }
+        }
+    }
+
+    private func remove(_ b: Batch) {
+        items.removeAll { b.ids.contains($0.id) }
+        batches.removeAll { $0.ids == b.ids }
+        if items.isEmpty { elapsed = 0; startedAt = nil }
+    }
+
+    private func forget(_ id: UUID) {
+        for i in batches.indices { batches[i].ids.removeAll { $0 == id } }
+        batches.removeAll { $0.ids.isEmpty }
+    }
+
+    private func discardBackup(_ f: FileEntry) {
+        if let b = f.backup { Undo.discard(b); f.backup = nil }
+    }
+}
+
+/// Set once by Panic, read by the pool threads before a file is touched.
+final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.lock(); value = true; lock.unlock() }
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+}
+
+/// The originals kept for Undo: a clone in a hidden folder on the file's own volume (instant and
+/// free on APFS), else in the app's caches.
+enum Undo {
+    static func keep(_ url: URL) throws -> URL {
+        let fm = FileManager.default
+        var last: Error = CocoaError(.fileWriteUnknown)
+        let places: [() -> URL?] = [
+            { try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true) },
+            {
+                guard let c = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+                let d = c.appendingPathComponent("local.exif.Exif/Undo/\(UUID().uuidString)")
+                return (try? fm.createDirectory(at: d, withIntermediateDirectories: true)).map { d }
+            },
+        ]
+        for place in places {
+            guard let d = place() else { continue }
+            let b = d.appendingPathComponent(url.lastPathComponent)
+            do { try fm.copyItem(at: url, to: b); return b } catch { last = error; try? fm.removeItem(at: d) }
+        }
+        throw last
+    }
+
+    /// The original back in place (backup) or the cleaned copy deleted (output elsewhere).
+    static func revert(_ url: URL, backup: URL?, output: URL?) -> Bool {
+        let fm = FileManager.default
+        if let backup {
+            if rename(backup.path, url.path) == 0 { return true }
+            do { _ = try fm.replaceItemAt(url, withItemAt: backup, options: .usingNewMetadataOnly); return true } catch { return false }
+        }
+        if let output, output != url, fm.fileExists(atPath: output.path) {
+            return (try? fm.removeItem(at: output)) != nil
+        }
+        return true
+    }
+
+    static func discard(_ backup: URL) {
+        try? FileManager.default.removeItem(at: backup.deletingLastPathComponent())
+    }
 }
 
 /// What one file goes through, on a pool thread (use_process_files.ts + exif_handlers.ts):
@@ -232,6 +386,7 @@ struct Job: Sendable {
     let options: CleanArgs.Options
     let copy: Bool
     let removeXattrs: Bool
+    let cancel: CancelFlag
 
     struct Result: Sendable {
         var before = Metadata()
@@ -243,12 +398,14 @@ struct Job: Sendable {
         var error: String?
         var failureSummary: String?
         var note: String?
+        var backup: URL?
     }
     enum Step: Sendable { case processing, done(Result) }
 
     func run(_ tool: ExifTool, reserve: (URL) -> URL, report: (Step) -> Void) {
         var r = Result()
         let path = url.path
+        if cancel.isSet { r.error = "Stopped"; report(.done(r)); return }
         guard let read = tool.run(CleanArgs.read + [path]) else {
             r.error = "ExifTool could not be started"; report(.done(r)); return
         }
@@ -263,6 +420,15 @@ struct Job: Sendable {
         if FileTypes.ext(url) == ".raf" {
             r.outcome = .refused; r.failureSummary = t("outcome.refusedRaf"); r.error = r.failureSummary
             report(.done(r)); return
+        }
+        // Panic pressed while this file was being read: it is left untouched.
+        if cancel.isSet { r.error = "Stopped"; report(.done(r)); return }
+        if !copy {
+            // The original is kept first, so Undo and Panic can put it back.
+            do { r.backup = try Undo.keep(url) } catch {
+                r.outcome = .failed; r.failureSummary = t("undo.noBackup"); r.error = error.localizedDescription
+                report(.done(r)); return
+            }
         }
         report(.processing)
         let destination = copy ? reserve(url) : url

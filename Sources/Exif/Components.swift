@@ -1,6 +1,6 @@
 import SwiftUI
 
-// Shared look of the suite (from Mantainance and Scene): fixed measures, text tones that turn
+// Shared look of the suite (from Maintenance and Scene): fixed measures, text tones that turn
 // grey in an inactive window, larger toolbar icons, faint cards.
 
 enum Layout {
@@ -37,8 +37,10 @@ extension View {
 struct ToolbarDim: ViewModifier {
     @Environment(\.controlActiveState) private var state
     @Environment(\.isEnabled) private var isEnabled
+    /// Colour when usable in the active window (Panic's red); label colour when nil.
+    var tint: Color? = nil
     func body(content: Content) -> some View {
-        let color: Color = !isEnabled ? Tone.disabled : (state == .inactive ? Tone.inactive : Color(nsColor: .labelColor))
+        let color: Color = !isEnabled ? Tone.disabled : (state == .inactive ? Tone.inactive : tint ?? Color(nsColor: .labelColor))
         return content.foregroundStyle(color)
     }
 }

@@ -9,6 +9,7 @@ enum Snapshots {
 
     static func startIfRequested() {
         let env = ProcessInfo.processInfo.environment
+        if let dir = env["EXIF_FRAMES"] { recordToolbar(dir) }
         guard let dir = env["EXIF_SNAPSHOT"] else { return }
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
@@ -30,6 +31,32 @@ enum Snapshots {
                             .write(to: URL(fileURLWithPath: "\(dir)/\(name)-screen.png"))
                     }
                 }
+            }
+        }
+    }
+}
+
+extension Snapshots {
+    private static var frameTimer: Timer?
+
+    /// EXIF_FRAMES=<folder>: the right end of the toolbar every 30 ms, written only when it
+    /// changed (frame-<ms since launch>.png), to check the PANIC / back pill animation.
+    static func recordToolbar(_ dir: String) {
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let t0 = Date()
+        var last: Data?
+        frameTimer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard let w = NSApp.windows.first(where: { $0.isVisible && $0.title == "Exif" }),
+                      let img = WindowCapture.image(w.windowNumber) else { return }
+                let s = CGFloat(img.width) / w.frame.width
+                let r = CGRect(x: CGFloat(img.width) - 300 * s, y: 0, width: 300 * s, height: 52 * s)
+                guard let crop = img.cropping(to: r) else { return }
+                let rep = NSBitmapImageRep(cgImage: crop)
+                guard let png = rep.representation(using: .png, properties: [:]), png != last else { return }
+                last = png
+                let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                try? png.write(to: URL(fileURLWithPath: String(format: "%@/frame-%06d.png", dir, ms)))
             }
         }
     }

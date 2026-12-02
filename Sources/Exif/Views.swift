@@ -50,6 +50,7 @@ struct ContentView: View {
         .navigationTitle("Exif")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                UndoPanicButton(model: model)
                 Button { Intake.chooseFiles() } label: { Image(systemName: "plus").toolbarIcon() }
                     .help(t("intake.chooseFiles"))
                 Button { Intake.chooseFolder() } label: { Image(systemName: "folder.badge.plus").toolbarIcon() }
@@ -98,6 +99,50 @@ enum Intake {
     }
 }
 
+/// One place, two buttons, in a pill level with the toolbar symbols: PANIC (red) while
+/// cleaning, which stops and undoes the run; the back arrow once cleaning is done, which undoes
+/// the last batch like ⌘Z. It appears only when one of them can act, and morphs between the two
+/// (width, colour, content).
+struct UndoPanicButton: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.controlActiveState) private var state
+
+    var body: some View {
+        let panic = model.isBusy
+        let shown = panic || model.canUndo || model.restoring
+        let enabled = !model.stopping && !model.restoring
+        let active = state != .inactive
+        Button { panic ? model.panic() : model.undo() } label: {
+            ZStack {
+                if panic {
+                    Text("PANIC")
+                        .font(.system(size: 12, weight: .heavy)).kerning(1.2)
+                        .foregroundStyle(.white.opacity(active ? 1 : 0.85))
+                        .transition(.blurReplace)
+                } else {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(active ? Color(nsColor: .labelColor) : Tone.inactive)
+                        .transition(.blurReplace)
+                }
+            }
+            .frame(width: panic ? 74 : 42, height: 28)
+            .background(Capsule().fill(panic ? AnyShapeStyle(Color.red.opacity(active ? 0.9 : 0.55)) : AnyShapeStyle(Color.primary.opacity(0.09))))
+            .contentShape(Capsule())
+            .opacity(enabled ? 1 : 0.5)
+            .scaleEffect(shown ? 1 : 0.6)
+            .opacity(shown ? 1 : 0)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled || !shown)
+        .help(panic ? t("panic.help") : t("undo.help"))
+        .accessibilityLabel(panic ? "Panic" : "Undo")
+        .frame(width: 74, alignment: .trailing)
+        .animation(.smooth(duration: 0.4), value: panic)
+        .animation(.smooth(duration: 0.3), value: shown)
+    }
+}
+
 // MARK: Empty state
 
 struct EmptyState: View {
@@ -106,9 +151,9 @@ struct EmptyState: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable().frame(width: 96, height: 96)
-                .opacity(model.dragActive ? 1 : 0.92)
+            Image(systemName: "arrow.down.doc")
+                .font(.system(size: 48, weight: .light))
+                .tone(model.dragActive ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
             Text(t("empty.title")).font(.title2.weight(.semibold)).tone(.primary)
             Text(model.dragActive ? t("empty.dropActive") : t("empty.subtitle"))
                 .multilineTextAlignment(.center).tone(.secondary)
@@ -462,7 +507,7 @@ struct StatusBar: View {
                     .font(.callout).monospacedDigit().tone(.secondary)
                 Button(t("statusBar.clear")) { model.clear() }
                     .buttonStyle(.link)
-                    .disabled(model.isProcessing)
+                    .disabled(model.isBusy || model.restoring)
                     .keyboardShortcut(.delete, modifiers: .command)
             }
         }

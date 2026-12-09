@@ -56,7 +56,7 @@ enum WAVClean {
 
         let dir = destination.deletingLastPathComponent()
         let tmp = dir.appendingPathComponent(".\(destination.lastPathComponent).exif-\(UUID().uuidString)")
-        guard FileManager.default.createFile(atPath: tmp.path, contents: nil),
+        guard FileManager.default.createFile(atPath: tmp.path, contents: nil, attributes: [.posixPermissions: 0o600]),
               let out = try? FileHandle(forWritingTo: tmp) else { throw Failure.writeFailed }
         do {
             func le32(_ v: UInt64) -> Data { withUnsafeBytes(of: UInt32(v).littleEndian) { Data($0) } }

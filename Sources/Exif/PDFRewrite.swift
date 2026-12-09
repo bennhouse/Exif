@@ -50,14 +50,21 @@ enum PDFRewrite {
         let dir = url.deletingLastPathComponent()
         let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).exif-\(UUID().uuidString.prefix(8)).pdf")
         defer { try? FileManager.default.removeItem(at: tmp) }
+        // Start private (0600) so restricted PDFs are never briefly world-readable before permissions are copied.
+        FileManager.default.createFile(atPath: tmp.path, contents: nil, attributes: [.posixPermissions: 0o600])
         guard doc.write(to: tmp) else { throw Failure.writeFailed }
 
-        var bytes = [UInt8](try Data(contentsOf: tmp))
-        blankInfo(&bytes)
-        blankJPEGMetadata(&bytes)
-        try Data(bytes).write(to: tmp)
-        guard let check = PDFDocument(url: tmp), Shape(check) == shape,
-              !Self.find(Array("xpacket begin".utf8), in: bytes, from: 0).isValid else { throw Failure.check }
+        var data = try Data(contentsOf: tmp)
+        data.withUnsafeMutableBytes { raw in
+            let buf = raw.bindMemory(to: UInt8.self)
+            blankInfo(buf)
+            blankJPEGMetadata(buf)
+        }
+        try data.write(to: tmp)
+        let hasXMP = data.withUnsafeBytes { raw -> Bool in
+            Self.find(Array("xpacket begin".utf8), in: raw.bindMemory(to: UInt8.self), from: 0).isValid
+        }
+        guard let check = PDFDocument(url: tmp), Shape(check) == shape, !hasXMP else { throw Failure.check }
         // The text layer: the same characters on every page. Where it differs (a font whose
         // character map didn't come through), the page must still look the same.
         var textChanged = false
@@ -116,7 +123,7 @@ enum PDFRewrite {
     // MARK: Info dictionary
 
     /// The trailer's /Info object, its dictionary's contents overwritten with spaces.
-    static func blankInfo(_ b: inout [UInt8]) {
+    static func blankInfo(_ b: UnsafeMutableBufferPointer<UInt8>) {
         let trailer = lastIndex(of: Array("trailer".utf8), in: b)
         guard trailer >= 0, let info = firstRange(of: Array("/Info".utf8), in: b, from: trailer) else { return }
         // "/Info 7 0 R"
@@ -164,7 +171,7 @@ enum PDFRewrite {
 
     /// Every JPEG that starts a stream: APP1 (Exif, XMP), APP3–APP13 (Photoshop/IPTC…), APP15 and
     /// COM segments have their contents zeroed, so no reader recognises them; their lengths stay.
-    static func blankJPEGMetadata(_ b: inout [UInt8]) {
+    static func blankJPEGMetadata(_ b: UnsafeMutableBufferPointer<UInt8>) {
         let keyword = Array("stream".utf8)
         var from = 0
         while let r = firstRange(of: keyword, in: b, from: from) {
@@ -194,14 +201,14 @@ enum PDFRewrite {
 
     private static func isSpace(_ c: UInt8) -> Bool { c == 0x20 || c == 0x0A || c == 0x0D || c == 0x09 || c == 0x0C || c == 0x00 }
 
-    private static func firstRange(of n: [UInt8], in h: [UInt8], from: Int) -> Range<Int>? {
-        let r = find(n, in: h, from: from)
+    private static func firstRange(of n: [UInt8], in h: UnsafeMutableBufferPointer<UInt8>, from: Int) -> Range<Int>? {
+        let r = find(n, in: UnsafeBufferPointer(h), from: from)
         return r.isValid ? r.index..<(r.index + n.count) : nil
     }
 
     struct Hit { let index: Int; var isValid: Bool { index >= 0 } }
 
-    static func find(_ n: [UInt8], in h: [UInt8], from: Int) -> Hit {
+    static func find(_ n: [UInt8], in h: UnsafeBufferPointer<UInt8>, from: Int) -> Hit {
         guard !n.isEmpty, h.count >= n.count, from <= h.count - n.count else { return Hit(index: -1) }
         let first = n[0]
         var i = from
@@ -217,11 +224,16 @@ enum PDFRewrite {
         return Hit(index: -1)
     }
 
-    private static func lastIndex(of n: [UInt8], in h: [UInt8]) -> Int {
-        guard h.count >= n.count else { return -1 }
+    private static func lastIndex(of n: [UInt8], in h: UnsafeMutableBufferPointer<UInt8>) -> Int {
+        guard !n.isEmpty, h.count >= n.count else { return -1 }
+        let first = n[0]
         var i = h.count - n.count
         while i >= 0 {
-            if h[i] == n[0], Array(h[i..<(i + n.count)]) == n { return i }
+            if h[i] == first {
+                var k = 1
+                while k < n.count, h[i + k] == n[k] { k += 1 }
+                if k == n.count { return i }
+            }
             i -= 1
         }
         return -1

@@ -29,12 +29,13 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 ditto vendor/exiftool "$APP/Contents/Resources/exiftool"
 cp Resources/strings.json "$APP/Contents/Resources/"
+cp Resources/PrivacyInfo.xcprivacy "$APP/Contents/Resources/"
 
 ID="local.exif.Exif"
 KC="$PWD/signing/exif.keychain-db"
 # ExifTool is a Perl script run by /usr/bin/perl: only the app itself needs signing.
 sign_all() {   # codesign options...
-    codesign --force "$@" --identifier "$ID" "$APP"
+    codesign --force --options runtime "$@" --identifier "$ID" "$APP"
 }
 if [[ "${ADHOC:-0}" == "1" ]]; then
     sign_all --sign -

@@ -4,6 +4,149 @@ import Combine
 enum FileStatus { case pending, reading, processing, complete, noMetadata, error }
 enum Outcome { case alreadyClean, unchanged, cleaned, refused, failed }
 
+/// Precomputed metadata diff row/group (built off the main thread in `Job.run` so expanding a row
+/// with hundreds of EXIF tags does zero grouping/allocation on the UI thread).
+struct MetadataField: Identifiable, Sendable, Equatable {
+    let id: Int
+    let name: String
+    let value: String
+    let removed: Bool
+}
+
+struct MetadataGroup: Identifiable, Sendable, Equatable {
+    let id: String
+    let raw: String
+    let title: String
+    let fields: [MetadataField]
+    let removedCount: Int
+
+    private static let friendly: [String: String] = [
+        "Camera": "metaGroupCamera", "GPS": "metaGroupLocation", "Location": "metaGroupLocation", "Time": "metaGroupTime",
+        "Author": "metaGroupAuthor", "Image": "metaGroupImage", "Video": "metaGroupVideo", "XMP": "metaGroupDocument",
+        "Document": "metaGroupDocument", "IPTC": "metaGroupPublishing", "ICC_Profile": "metaGroupColorProfile",
+        "MakerNotes": "metaGroupCameraInternals",
+    ]
+
+    static func build(before: Metadata, after: Metadata) -> [MetadataGroup] {
+        let afterKeys = Set(after.fields.map(\.key))
+        let beforeKeys = Set(before.fields.map(\.key))
+        var order: [String] = []
+        var map: [String: [MetadataField]] = [:]
+        var nextID = 0
+        func add(_ key: String, _ value: String, _ removed: Bool) {
+            let (g, f): (String, String) = key.firstIndex(of: ":").map {
+                (String(key[..<$0]), String(key[key.index(after: $0)...]))
+            } ?? ("Other", key)
+            if map[g] == nil { order.append(g); map[g] = [] }
+            map[g]!.append(MetadataField(id: nextID, name: f, value: value, removed: removed))
+            nextID += 1
+        }
+        for (k, v) in before.fields { add(k, v, !afterKeys.contains(k)) }
+        for (k, v) in after.fields where !beforeKeys.contains(k) { add(k, v, false) }
+        return order.map { raw in
+            let fields = map[raw]!
+            let removed = fields.filter(\.removed).count
+            let groupLabel = t(Self.friendly[raw] ?? "metaGroupOther")
+                + (Self.friendly[raw] == nil && raw != "Other" ? " · \(raw)" : "")
+            let title = t("metadataGroupHeader", ["groupName": groupLabel, "removed": removed, "total": fields.count])
+            return MetadataGroup(id: raw, raw: raw, title: title, fields: fields, removedCount: removed)
+        }
+    }
+}
+
+/// Flat row model for `FileTable`'s single `LazyVStack`: keeps folders with thousands of files
+/// and expanded files with hundreds of EXIF tags fully virtualized.
+enum TableRow: Identifiable, Equatable {
+    enum RowID: Hashable {
+        case folder(UUID)
+        case file(UUID)
+        case metaSummary(UUID)
+        case metaGroup(UUID, String)
+        case metaField(UUID, Int)
+    }
+
+    case folder(FolderGroup, isExpanded: Bool, isOdd: Bool)
+    case file(FileEntry, isExpanded: Bool, indent: CGFloat, isOdd: Bool)
+    case metaSummary(FileEntry, indent: CGFloat)
+    case metaGroupHeader(fileID: UUID, group: MetadataGroup, isFirst: Bool, indent: CGFloat)
+    case metaField(fileID: UUID, field: MetadataField, isLast: Bool, indent: CGFloat)
+
+    var id: RowID {
+        switch self {
+        case .folder(let g, _, _): .folder(g.id)
+        case .file(let f, _, _, _): .file(f.id)
+        case .metaSummary(let f, _): .metaSummary(f.id)
+        case .metaGroupHeader(let fid, let g, _, _): .metaGroup(fid, g.raw)
+        case .metaField(let fid, let field, _, _): .metaField(fid, field.id)
+        }
+    }
+
+    static func == (lhs: TableRow, rhs: TableRow) -> Bool {
+        switch (lhs, rhs) {
+        case (.folder(let a, let ae, let ao), .folder(let b, let be, let bo)):
+            return a === b && ae == be && ao == bo
+        case (.file(let a, let ae, let ai, let ao), .file(let b, let be, let bi, let bo)):
+            return a === b && ae == be && ai == bi && ao == bo
+        case (.metaSummary(let a, let ai), .metaSummary(let b, let bi)):
+            return a === b && ai == bi
+        case (.metaGroupHeader(let af, let ag, let aFirst, let ai), .metaGroupHeader(let bf, let bg, let bFirst, let bi)):
+            return af == bf && ag.id == bg.id && ag.title == bg.title && aFirst == bFirst && ai == bi
+        case (.metaField(let af, let aField, let aLast, let ai), .metaField(let bf, let bField, let bLast, let bi)):
+            return af == bf && aField == bField && aLast == bLast && ai == bi
+        default:
+            return false
+        }
+    }
+}
+
+/// Isolated observable store for the table's flattened rows so ticks (`elapsed`), toasts, and
+/// drag hover never trigger a full-table rebuild.
+@MainActor
+final class TableStore: ObservableObject {
+    @Published private(set) var rows: [TableRow] = []
+    @Published private(set) var stripeStartIndex = 0
+
+    func rebuild(items: [ListItem], expandedFiles: Set<UUID>) {
+        var out: [TableRow] = []
+        out.reserveCapacity(items.count * 2)
+        var stripeIndex = 0
+
+        func appendFile(_ f: FileEntry, indent: CGFloat) {
+            let isExpanded = expandedFiles.contains(f.id) && f.isExpandable
+            out.append(.file(f, isExpanded: isExpanded, indent: indent, isOdd: stripeIndex % 2 == 1))
+            stripeIndex += 1
+            guard isExpanded else { return }
+            out.append(.metaSummary(f, indent: indent))
+            let groups = f.metadataGroups
+            for (gi, g) in groups.enumerated() {
+                out.append(.metaGroupHeader(fileID: f.id, group: g, isFirst: gi == 0, indent: indent))
+                let lastGroup = gi == groups.count - 1
+                for (fi, field) in g.fields.enumerated() {
+                    let isLast = lastGroup && fi == g.fields.count - 1
+                    out.append(.metaField(fileID: f.id, field: field, isLast: isLast, indent: indent))
+                }
+            }
+        }
+
+        for item in items {
+            switch item {
+            case .file(let f):
+                appendFile(f, indent: 0)
+            case .folder(let g):
+                out.append(.folder(g, isExpanded: g.expanded, isOdd: stripeIndex % 2 == 1))
+                stripeIndex += 1
+                if g.expanded {
+                    for f in g.files {
+                        appendFile(f, indent: 22)
+                    }
+                }
+            }
+        }
+        rows = out
+        stripeStartIndex = stripeIndex
+    }
+}
+
 /// One file in the list (ExifCleaner's FileEntry).
 @MainActor
 final class FileEntry: ObservableObject, Identifiable {
@@ -12,6 +155,8 @@ final class FileEntry: ObservableObject, Identifiable {
     let name: String
     let ext: String
     let size: Int64
+    let formattedSize: String
+    weak var folder: FolderGroup?
     @Published var status = FileStatus.pending
     @Published var before = Metadata()
     @Published var after = Metadata()
@@ -19,19 +164,26 @@ final class FileEntry: ObservableObject, Identifiable {
     @Published var removed = 0
     @Published var output: URL?
     @Published var outputSize: Int64?
+    @Published var sizeText: String
     @Published var error: String?
     @Published var failureSummary: String?
     /// Shown under the name when the file was cleaned with a reservation (a PDF ExifTool cleaned
     /// but Exif couldn't write again from scratch).
     @Published var note: String?
+    /// Precomputed diff groups ready to render with zero main-thread grouping work.
+    var metadataGroups: [MetadataGroup] = []
     /// The original as it was before cleaning in place, kept for Undo and Panic.
     var backup: URL?
 
-    init(url: URL) {
+    init(url: URL, size: Int64, formattedSize: String? = nil, folder: FolderGroup? = nil) {
         self.url = url
-        name = url.lastPathComponent
-        ext = url.pathExtension.uppercased()
-        size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0 ?? 0) } ?? 0
+        self.name = url.lastPathComponent
+        self.ext = url.pathExtension.uppercased()
+        self.size = size
+        let fmt = formattedSize ?? ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+        self.formattedSize = fmt
+        self.sizeText = fmt
+        self.folder = folder
     }
 
     var isDone: Bool { status == .complete || status == .noMetadata || status == .error }
@@ -50,6 +202,7 @@ final class FolderGroup: ObservableObject, Identifiable {
     @Published var expanded = true
     @Published var scanning = true
     @Published var found = 0
+    @Published var pendingCount = 0
     init(url: URL) { self.url = url }
     var name: String { url.lastPathComponent }
 }
@@ -75,6 +228,29 @@ final class AppModel: ObservableObject {
     /// Undo is putting files back (on a background thread).
     @Published private(set) var restoring = false
 
+    /// Isolated row store for `FileTable` so timer ticks, toasts, and drag hover never rebuild the list.
+    let table = TableStore()
+    private var expandedFiles: Set<UUID> = []
+
+    func toggleExpanded(_ id: UUID) {
+        if expandedFiles.contains(id) { expandedFiles.remove(id) } else { expandedFiles.insert(id) }
+        rebuildTable()
+    }
+
+    func setExpanded(_ id: UUID, _ isExpanded: Bool) {
+        let changed = isExpanded ? expandedFiles.insert(id).inserted : (expandedFiles.remove(id) != nil)
+        if changed { rebuildTable() }
+    }
+
+    func toggleFolder(_ group: FolderGroup) {
+        group.expanded.toggle()
+        rebuildTable()
+    }
+
+    private func rebuildTable() {
+        table.rebuild(items: items, expandedFiles: expandedFiles)
+    }
+
     /// What one drop or Open added: Undo takes the last one back, Panic every one of the run.
     private struct Batch { let run: Int; var ids: [UUID] }
     private var batches: [Batch] = []
@@ -84,6 +260,7 @@ final class AppModel: ObservableObject {
 
     private var queue: [FileEntry] = []
     private var running = 0
+    private var preparing = 0
     private var startedAt: Date?
     private var timer: Timer?
     private let pool = ToolPool()
@@ -94,17 +271,43 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Single-pass summary without allocating intermediate arrays.
+    var stats: (total: Int, cleaned: Int, tagsRemoved: Int) {
+        var total = 0, cleaned = 0, tags = 0
+        func tally(_ f: FileEntry) {
+            total += 1
+            if f.outcome == .cleaned { cleaned += 1 }
+            tags += f.removed
+        }
+        for item in items {
+            switch item {
+            case .file(let f): tally(f)
+            case .folder(let g): for f in g.files { tally(f) }
+            }
+        }
+        return (total, cleaned, tags)
+    }
+
     var hasFiles: Bool { !items.isEmpty }
-    var totalCount: Int { allFiles.count }
-    var cleanedCount: Int { allFiles.filter { $0.outcome == .cleaned }.count }
-    var tagsRemoved: Int { allFiles.reduce(0) { $0 + $1.removed } }
+    var totalCount: Int { stats.total }
+    var cleanedCount: Int { stats.cleaned }
+    var tagsRemoved: Int { stats.tagsRemoved }
     var isProcessing: Bool { running > 0 || !queue.isEmpty }
-    /// Cleaning, or a dropped folder still being scanned: Panic is offered.
-    var isBusy: Bool { isProcessing || stopping || items.contains { if case .folder(let g) = $0 { g.scanning } else { false } } }
+    /// Cleaning, preparing intake, or a dropped folder still being scanned: Panic is offered.
+    var isBusy: Bool {
+        preparing > 0 || isProcessing || stopping || items.contains {
+            if case .folder(let g) = $0 { g.scanning } else { false }
+        }
+    }
     var canUndo: Bool { !isBusy && !restoring && !batches.isEmpty }
 
-    /// Starts one ExifTool right after launch so the first file doesn't wait for Perl.
-    func warmUp() { pool.warmUp() }
+    /// Starts one ExifTool right after launch so the first file doesn't wait for Perl, and
+    /// clears any orphaned Undo backups left behind by an earlier crash.
+    func warmUp() {
+        pool.warmUp()
+        DispatchQueue.global(qos: .utility).async { Undo.cleanupOrphans() }
+    }
+
     func shutdown() {
         pool.shutdown()
         for f in allFiles { discardBackup(f) }
@@ -116,67 +319,115 @@ final class AppModel: ObservableObject {
         for f in allFiles { discardBackup(f) }
         batches.removeAll()
         items.removeAll()
+        expandedFiles.removeAll()
         elapsed = 0
         startedAt = nil
+        rebuildTable()
     }
 
     // MARK: Intake
 
-    func add(_ urls: [URL]) {
-        guard !stopping, !restoring else { return }
-        if !isBusy { run += 1; cancel = CancelFlag() }
-        let firstNew = items.count
-        var files: [FileEntry] = []
-        var skipped = 0
-        for url in urls {
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
-            if isDir.boolValue {
-                let group = FolderGroup(url: url)
-                items.append(.folder(group))
-                scan(group)
-            } else if FileTypes.isSupported(url) {
-                let f = FileEntry(url: url)
-                items.append(.file(f))
-                files.append(f)
-            } else {
-                skipped += 1
-            }
-        }
-        if skipped > 0 { show(t("intake.unsupportedSkipped", ["count": skipped])) }
-        let ids = items[firstNew...].map(\.id)
-        if !ids.isEmpty { batches.append(Batch(run: run, ids: ids)) }
-        enqueue(files)
+    private enum ProbedURL: Sendable {
+        case folder(URL)
+        case file(URL, Int64, String)
+        case unsupported
     }
 
-    /// Folder recursion: every supported file inside, found on a background thread.
+    func add(_ urls: [URL]) {
+        guard !stopping, !restoring, !urls.isEmpty else { return }
+        if !isBusy { run += 1; cancel = CancelFlag() }
+        let targetRun = run
+        preparing += 1
+        objectWillChange.send()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+            var probed: [ProbedURL] = []
+            probed.reserveCapacity(urls.count)
+            for url in urls {
+                guard let rv = try? url.resourceValues(forKeys: keys) else { continue }
+                // Skip symlinks so dropping one can never overwrite an unintended target.
+                if rv.isSymbolicLink == true { probed.append(.unsupported); continue }
+                if rv.isDirectory == true {
+                    probed.append(.folder(url))
+                } else if rv.isRegularFile == true, FileTypes.isSupported(url) {
+                    let sz = Int64(rv.fileSize ?? 0)
+                    let fmt = ByteCountFormatter.string(fromByteCount: sz, countStyle: .file)
+                    probed.append(.file(url, sz, fmt))
+                } else {
+                    probed.append(.unsupported)
+                }
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.preparing = max(0, self.preparing - 1)
+                    guard !self.stopping, !self.restoring else {
+                        self.objectWillChange.send()
+                        if self.stopping && self.running == 0 && self.preparing == 0 { self.pump() }
+                        return
+                    }
+                    let firstNew = self.items.count
+                    var files: [FileEntry] = []
+                    var skipped = 0
+                    for entry in probed {
+                        switch entry {
+                        case .folder(let url):
+                            let group = FolderGroup(url: url)
+                            self.items.append(.folder(group))
+                            self.scan(group)
+                        case .file(let url, let size, let fmt):
+                            let f = FileEntry(url: url, size: size, formattedSize: fmt)
+                            self.items.append(.file(f))
+                            files.append(f)
+                        case .unsupported:
+                            skipped += 1
+                        }
+                    }
+                    if skipped > 0 { self.show(t("intake.unsupportedSkipped", ["count": skipped])) }
+                    let ids = self.items[firstNew...].map(\.id)
+                    if !ids.isEmpty { self.batches.append(Batch(run: targetRun, ids: ids)) }
+                    self.rebuildTable()
+                    self.enqueue(files)
+                }
+            }
+        }
+    }
+
+    /// Folder recursion: every supported file inside (and its size), found on a background thread.
     private func scan(_ group: FolderGroup) {
         let root = group.url
         DispatchQueue.global(qos: .userInitiated).async {
-            var found: [URL] = []
-            let keys: [URLResourceKey] = [.isRegularFileKey]
+            var found: [(url: URL, size: Int64, fmt: String)] = []
+            let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
             if let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
                 for case let u as URL in e where FileTypes.isSupported(u) {
-                    if (try? u.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true { found.append(u) }
+                    guard let rv = try? u.resourceValues(forKeys: Set(keys)),
+                          rv.isSymbolicLink != true, rv.isRegularFile == true else { continue }
+                    let sz = Int64(rv.fileSize ?? 0)
+                    let fmt = ByteCountFormatter.string(fromByteCount: sz, countStyle: .file)
+                    found.append((u, sz, fmt))
                 }
             }
-            found.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            found.sort { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
             DispatchQueue.main.async {
-                // Undone or stopped while scanning: nothing to add.
-                guard !self.stopping, self.items.contains(where: { $0.id == group.id }) else {
-                    group.scanning = false; self.objectWillChange.send(); return
+                MainActor.assumeIsolated {
+                    // Undone or stopped while scanning: nothing to add.
+                    guard !self.stopping, self.items.contains(where: { $0.id == group.id }) else {
+                        group.scanning = false; self.objectWillChange.send(); return
+                    }
+                    let files = found.map { FileEntry(url: $0.url, size: $0.size, formattedSize: $0.fmt, folder: group) }
+                    group.files = files
+                    group.found = files.count
+                    group.pendingCount = files.count
+                    group.scanning = false
+                    if files.isEmpty, let i = self.items.firstIndex(where: { $0.id == group.id }) {
+                        self.items.remove(at: i)
+                        self.show(t("folder.supportedFiles", ["count": 0]))
+                        self.forget(group.id)
+                    }
+                    self.rebuildTable()
+                    self.objectWillChange.send()
+                    self.enqueue(files)
                 }
-                let files = found.map { FileEntry(url: $0) }
-                group.files = files
-                group.found = files.count
-                group.scanning = false
-                if files.isEmpty, let i = self.items.firstIndex(where: { $0.id == group.id }) {
-                    self.items.remove(at: i)
-                    self.show(t("folder.supportedFiles", ["count": 0]))
-                    self.forget(group.id)
-                }
-                self.objectWillChange.send()
-                self.enqueue(files)
             }
         }
     }
@@ -190,7 +441,10 @@ final class AppModel: ObservableObject {
     // MARK: Processing
 
     private func enqueue(_ files: [FileEntry]) {
-        guard !files.isEmpty else { return }
+        guard !files.isEmpty else {
+            objectWillChange.send()
+            return
+        }
         if timer == nil {
             // A new batch keeps counting from where the last one stopped, until Clear.
             startedAt = Date().addingTimeInterval(-Double(elapsed))
@@ -203,7 +457,10 @@ final class AppModel: ObservableObject {
     }
 
     private func tick() {
-        if let s = startedAt { elapsed = Int(Date().timeIntervalSince(s)) }
+        if let s = startedAt {
+            let next = Int(Date().timeIntervalSince(s))
+            if next != elapsed { elapsed = next }
+        }
         updateBadge()
     }
 
@@ -224,9 +481,12 @@ final class AppModel: ObservableObject {
             }
         }
         updateBadge()
-        if queue.isEmpty && running == 0 {
+        if queue.isEmpty && running == 0 && preparing == 0 {
             timer?.invalidate(); timer = nil
-            if let s = startedAt { elapsed = Int(Date().timeIntervalSince(s)) }
+            if let s = startedAt {
+                let final = Int(Date().timeIntervalSince(s))
+                if final != elapsed { elapsed = final }
+            }
             startedAt = nil
             NSApp.dockTile.badgeLabel = nil
             if stopping { finishPanic() } else if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
@@ -241,8 +501,12 @@ final class AppModel: ObservableObject {
         case .done(let r):
             f.before = r.before
             f.after = r.after
+            f.metadataGroups = r.groups
             f.output = r.output
             f.outputSize = r.outputSize
+            if let o = r.outputSize, o != f.size, let fmt = r.outputSizeText {
+                f.sizeText = "\(f.formattedSize) → \(fmt)"
+            }
             f.error = r.error
             f.failureSummary = r.failureSummary
             f.note = r.note
@@ -254,6 +518,8 @@ final class AppModel: ObservableObject {
             case .refused, .failed: f.status = .error
             default: f.status = .complete
             }
+            if expandedFiles.contains(f.id) { rebuildTable() }
+            if let g = f.folder { g.pendingCount = max(0, g.pendingCount - 1) }
             running -= 1
             objectWillChange.send()
             pump()
@@ -280,8 +546,11 @@ final class AppModel: ObservableObject {
         guard isBusy, !stopping else { return }
         stopping = true
         cancel.set()
+        for f in queue {
+            if let g = f.folder { g.pendingCount = max(0, g.pendingCount - 1) }
+        }
         queue.removeAll()
-        if running == 0 { pump() } else { updateBadge() }
+        if running == 0 && preparing == 0 { pump() } else { updateBadge() }
     }
 
     private func finishPanic() {
@@ -316,9 +585,12 @@ final class AppModel: ObservableObject {
     }
 
     private func remove(_ b: Batch) {
+        let removedIDs = Set(files(of: b).map(\.id))
+        expandedFiles.subtract(removedIDs)
         items.removeAll { b.ids.contains($0.id) }
         batches.removeAll { $0.ids == b.ids }
         if items.isEmpty { elapsed = 0; startedAt = nil }
+        rebuildTable()
     }
 
     private func forget(_ id: UUID) {
@@ -350,7 +622,7 @@ enum Undo {
             {
                 guard let c = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
                 let d = c.appendingPathComponent("local.exif.Exif/Undo/\(UUID().uuidString)")
-                return (try? fm.createDirectory(at: d, withIntermediateDirectories: true)).map { d }
+                return (try? fm.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])).map { d }
             },
         ]
         for place in places {
@@ -359,6 +631,15 @@ enum Undo {
             do { try fm.copyItem(at: url, to: b); return b } catch { last = error; try? fm.removeItem(at: d) }
         }
         throw last
+    }
+
+    /// Removes any Undo backup folders left in Caches after an unclean termination.
+    static func cleanupOrphans() {
+        let fm = FileManager.default
+        guard let c = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        let root = c.appendingPathComponent("local.exif.Exif/Undo")
+        guard fm.fileExists(atPath: root.path) else { return }
+        try? fm.removeItem(at: root)
     }
 
     /// The original back in place (backup) or the cleaned copy deleted (output elsewhere).
@@ -391,8 +672,10 @@ struct Job: Sendable {
     struct Result: Sendable {
         var before = Metadata()
         var after = Metadata()
+        var groups: [MetadataGroup] = []
         var output: URL?
         var outputSize: Int64?
+        var outputSizeText: String?
         var outcome = Outcome.failed
         var removed = 0
         var error: String?
@@ -404,30 +687,44 @@ struct Job: Sendable {
 
     func run(_ tool: ExifTool, reserve: (URL) -> URL, report: (Step) -> Void) {
         var r = Result()
-        let path = url.path
-        if cancel.isSet { r.error = "Stopped"; report(.done(r)); return }
+        func finish() {
+            if r.groups.isEmpty && (!r.before.fields.isEmpty || !r.after.fields.isEmpty) {
+                r.groups = MetadataGroup.build(before: r.before, after: r.after)
+            }
+            if let o = r.outputSize, r.outputSizeText == nil {
+                r.outputSizeText = ByteCountFormatter.string(fromByteCount: o, countStyle: .file)
+            }
+            report(.done(r))
+        }
+        let path = url.standardizedFileURL.path
+        // Absolute POSIX paths always start with "/" so ExifTool `-@ -` never parses them as options or comments.
+        guard path.hasPrefix("/") else {
+            r.outcome = .failed; r.error = "Unsupported file path"; finish(); return
+        }
+        if cancel.isSet { r.error = "Stopped"; finish(); return }
         guard let read = tool.run(CleanArgs.read + [path]) else {
-            r.error = "ExifTool could not be started"; report(.done(r)); return
+            r.error = "ExifTool could not be started"; finish(); return
         }
         r.before = Metadata.parse(read.stdout)
         if let e = r.before.error {
-            r.outcome = .failed; r.error = e; report(.done(r)); return
+            r.outcome = .failed; r.error = e; finish(); return
         }
         if r.before.count == 0 && !removeXattrs {
             r.outcome = .alreadyClean; r.after = r.before; r.output = url
-            report(.done(r)); return
+            finish(); return
         }
         if FileTypes.ext(url) == ".raf" {
             r.outcome = .refused; r.failureSummary = t("outcome.refusedRaf"); r.error = r.failureSummary
-            report(.done(r)); return
+            r.after = r.before
+            finish(); return
         }
         // Panic pressed while this file was being read: it is left untouched.
-        if cancel.isSet { r.error = "Stopped"; report(.done(r)); return }
+        if cancel.isSet { r.error = "Stopped"; finish(); return }
         if !copy {
             // The original is kept first, so Undo and Panic can put it back.
             do { r.backup = try Undo.keep(url) } catch {
                 r.outcome = .failed; r.failureSummary = t("undo.noBackup"); r.error = error.localizedDescription
-                report(.done(r)); return
+                finish(); return
             }
         }
         report(.processing)
@@ -441,7 +738,7 @@ struct Job: Sendable {
                 r.outcome = .failed
                 r.failureSummary = t("writeFailedSummary")
                 r.error = error.localizedDescription
-                report(.done(r)); return
+                finish(); return
             }
         } else if r.before.count > 0 {
             let w = tool.run(CleanArgs.sanitize(source: path, destination: copy ? destination.path : nil, s: options))
@@ -457,7 +754,7 @@ struct Job: Sendable {
                     r.outcome = .failed
                     r.failureSummary = t("writeFailedSummary")
                     r.error = err ?? w?.stderr.trimmingCharacters(in: .whitespacesAndNewlines) ?? "ExifTool stopped"
-                    report(.done(r)); return
+                    finish(); return
                 }
             }
             // PDFs: written again from scratch, so ExifTool's appended update can't be undone. Also
@@ -486,7 +783,7 @@ struct Job: Sendable {
             // Only the attributes to clear: the copy is the original's bytes.
             do { try FileManager.default.copyItem(at: url, to: destination) } catch {
                 r.outcome = .failed; r.failureSummary = t("writeFailedSummary"); r.error = error.localizedDescription
-                report(.done(r)); return
+                finish(); return
             }
         }
         var failed = false
@@ -494,7 +791,7 @@ struct Job: Sendable {
             failed = true; r.outcome = .failed; r.failureSummary = t("xattrFailedSummary"); r.error = t("xattrFailedSummary")
         }
         r.output = outPath
-        r.outputSize = (try? outPath.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0 ?? 0) }
+        r.outputSize = (try? outPath.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) }
         if let a = tool.run(CleanArgs.read + [outPath.path]) {
             r.after = Metadata.parse(a.stdout)
             // A PDF written by PDFKit gets a standard sRGB colour space, which ExifTool lists as an
@@ -511,7 +808,7 @@ struct Job: Sendable {
             // Only the attributes were cleared on a file with no metadata: "unchanged".
             r.outcome = r.before.count == 0 ? .unchanged : (r.removed == 0 ? .unchanged : .cleaned)
         }
-        report(.done(r))
+        finish()
     }
 }
 
@@ -555,12 +852,21 @@ final class ToolPool: @unchecked Sendable {
 
     func run(_ job: Job, report: @escaping @Sendable (Job.Step) -> Void) {
         lock.lock()
-        let i = free.isEmpty ? 0 : free.removeFirst()
+        let leased = !free.isEmpty
+        let i = leased ? free.removeFirst() : 0
         lock.unlock()
         let tool = tools[i]
         queues[i].async { [self] in
-            job.run(tool, reserve: reserve, report: report)
-            lock.lock(); free.append(i); lock.unlock()
+            var claimed: [String] = []
+            job.run(tool, reserve: { url in
+                let dest = reserve(url)
+                claimed.append(dest.path)
+                return dest
+            }, report: report)
+            lock.lock()
+            for p in claimed { reserved.remove(p) }
+            if leased { free.append(i) }
+            lock.unlock()
         }
     }
 
@@ -569,11 +875,10 @@ final class ToolPool: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         var u = FileTypes.cleanedPath(for: url)
         var n = 2
-        while reserved.contains(u.path) {
+        while reserved.contains(u.path) || FileManager.default.fileExists(atPath: u.path) {
             let base = url.deletingPathExtension().lastPathComponent
             let ext = url.pathExtension.isEmpty ? "" : "." + url.pathExtension
             u = url.deletingLastPathComponent().appendingPathComponent("\(base)_cleaned_\(n)\(ext)")
-            if !FileManager.default.fileExists(atPath: u.path) && !reserved.contains(u.path) { break }
             n += 1
         }
         reserved.insert(u.path)

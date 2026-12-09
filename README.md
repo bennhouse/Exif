@@ -10,7 +10,7 @@ Exif is a native macOS version of [ExifCleaner](https://github.com/szTheory/exif
 
 - **Add files**: drop files or folders on the window or the Dock icon, use **Choose files** (⌘O) / **Choose folder** (⇧⌘O), the + and folder buttons in the toolbar, or *Open With › Exif* in Finder. Folders are searched inside, and their files are listed under the folder's row (collapsible). Unsupported files are skipped, and a message says how many.
 - **The list**: name, type, size (before → after), tags before and after; the name column takes whatever width the window has, the other four keep theirs on the right, centred; a ✓ when the file was cleaned. Under the name: *Written to a copy*, or why a file was left alone (no metadata found, nothing removable, RAF refused, an error). Click a row to see its metadata grouped (Camera, Location, Time, Author, Image, Color profile…): what was removed and what was kept, with **Copy all**. The arrow on the right shows the file in Finder.
-- **Status bar**: "*n* of *m* cleaned — *x* tags removed — *s* s", and **Clear**. The Dock icon shows how many files are left while it works.
+- **Status bar**: "*n* of *m* cleaned - *x* tags removed - *s*s", and **Clear** (⌘⌫). The Dock icon shows how many files are left while it works.
 - **Settings** (Exif › Settings…, ⌘,), in a settings window of their own as in the other apps of the suite, saved at once:
 
 | Setting | Default | |
@@ -34,7 +34,7 @@ macOS adds a `com.apple.provenance` attribute to the files apps write (it names,
 | --- | --- | --- |
 | App | Electron (Chromium + Node), React | native SwiftUI, 23 MB |
 | First launch (measured on this Mac) | 2.2 s to the window | 0.34 s |
-| Window | web page in a window, drawer for settings, 26 languages | macOS window with unified toolbar, a settings window, system controls; English only |
+| Window | web page in a window, drawer for settings, 26 languages | minimal dark Studio Matte macOS window with 40 pt top bar, a settings window, neutral controls; English only |
 | Files at once | one ExifTool process, files one after the other | up to four ExifTool processes, files in parallel |
 
 ExifTool (Perl) starts in the background right after the window opens, so neither the launch nor the first file waits for it, and it stays open between files (`-stay_open`). 13 sample files of every kind are cleaned in about 0.4 s.

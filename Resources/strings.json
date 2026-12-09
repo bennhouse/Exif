@@ -19,7 +19,7 @@
   "intake.chooseFolder": "Choose folder",
   "intake.dropZone": "File drop zone",
   "intake.foldersUnreadable": "{count} folders couldn't be read",
-  "intake.outputCopy": "Cleaned copies will be created — originals stay untouched.",
+  "intake.outputCopy": "Cleaned copies will be created - originals stay untouched.",
   "intake.outputOverwrite": "Files will be cleaned in place.",
   "intake.unsupportedSkipped": "{count} unsupported files skipped",
   "menu.app.about": "About ",

@@ -6,11 +6,13 @@ import Foundation
 final class ExifTool: @unchecked Sendable {
     struct Output { var stdout: String; var stderr: String }
 
-    static var script: URL {
+    static var script: URL? {
+        #if DEBUG
         if let dir = ProcessInfo.processInfo.environment["EXIF_TOOLS"] {
             return URL(fileURLWithPath: dir).appendingPathComponent("exiftool")
         }
-        return Bundle.main.resourceURL!.appendingPathComponent("exiftool/exiftool")
+        #endif
+        return Bundle.main.resourceURL?.appendingPathComponent("exiftool/exiftool")
     }
 
     private var process: Process?
@@ -25,10 +27,11 @@ final class ExifTool: @unchecked Sendable {
     @discardableResult
     func start() -> Bool {
         if let p = process, p.isRunning { return true }
+        guard let scriptURL = Self.script else { return false }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
         // -config "" (first argument): never load a ~/.ExifTool_config.
-        p.arguments = [Self.script.path, "-config", "", "-stay_open", "True", "-@", "-"]
+        p.arguments = [scriptURL.path, "-config", "", "-stay_open", "True", "-@", "-"]
         var env = ProcessInfo.processInfo.environment
         env["LANG"] = "en_US.UTF-8"
         p.environment = env
@@ -46,10 +49,21 @@ final class ExifTool: @unchecked Sendable {
     }
 
     func stop() {
-        guard let p = process, p.isRunning else { return }
-        try? stdin?.write(contentsOf: Data("-stay_open\nFalse\n".utf8))
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1) { if p.isRunning { p.terminate() } }
+        let p = process
         process = nil
+        if let p, p.isRunning {
+            try? stdin?.write(contentsOf: Data("-stay_open\nFalse\n".utf8))
+            try? stdin?.close()
+            let deadline = Date().addingTimeInterval(0.35)
+            while p.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+            if p.isRunning { p.terminate() }
+        } else {
+            try? stdin?.close()
+        }
+        try? stdout?.close()
+        try? stderr?.close()
+        stdin = nil; stdout = nil; stderr = nil
+        outBuffer.removeAll(); errBuffer.removeAll()
     }
 
     /// Runs one command and waits for its output. Not thread-safe: one caller at a time.
@@ -57,13 +71,16 @@ final class ExifTool: @unchecked Sendable {
         guard start(), let stdin, let stdout, let stderr else { return nil }
         counter += 1
         let marker = "{ready\(counter)}"
-        // Arguments go one per line; a newline inside one would split it, so those are refused.
-        guard !args.contains(where: { $0.contains("\n") }) else { return Output(stdout: "", stderr: "Error: unsupported file name") }
+        // Arguments go one per line in `-@ -` mode: CR, LF or NUL would split or truncate lines
+        // and allow option injection, so those are refused.
+        guard !args.contains(where: { $0.contains("\n") || $0.contains("\r") || $0.contains("\0") }) else {
+            return Output(stdout: "", stderr: "Error: unsupported file name")
+        }
         // -echo4 writes the same marker on stderr once the command is done, so both streams can be read to it.
         let text = (args + ["-echo4", marker, "-execute\(counter)"]).joined(separator: "\n") + "\n"
-        do { try stdin.write(contentsOf: Data(text.utf8)) } catch { process = nil; return nil }
+        do { try stdin.write(contentsOf: Data(text.utf8)) } catch { stop(); return nil }
         guard let out = read(stdout, &outBuffer, until: marker), let err = read(stderr, &errBuffer, until: marker) else {
-            process?.terminate(); process = nil
+            stop()
             return nil
         }
         return Output(stdout: out, stderr: err)

@@ -8,7 +8,11 @@ enum Snapshots {
     private static var timer: Timer?
 
     static func startIfRequested() {
+        #if DEBUG
         let env = ProcessInfo.processInfo.environment
+        if let a = env["EXIF_APPEARANCE"] {
+            NSApp.appearance = NSAppearance(named: a == "dark" ? .darkAqua : .aqua)
+        }
         if let dir = env["EXIF_FRAMES"] { recordToolbar(dir) }
         guard let dir = env["EXIF_SNAPSHOT"] else { return }
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -33,6 +37,7 @@ enum Snapshots {
                 }
             }
         }
+        #endif
     }
 }
 

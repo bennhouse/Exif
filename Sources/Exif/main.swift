@@ -8,11 +8,9 @@ struct ExifApp: App {
     var body: some Scene {
         Window("Exif", id: "main") {
             ContentView()
-                // No scroll bars anywhere: with "Always show" they took space and lists changed width.
-                .scrollIndicators(.never)
         }
         .defaultSize(width: 900, height: 580)
-        .windowToolbarStyle(.unified(showsTitle: true))
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Open…") { Intake.chooseFiles() }.keyboardShortcut("o")
@@ -28,11 +26,14 @@ struct ExifApp: App {
         // Exif › Settings… (⌘,): a window of its own, as in the other apps of the suite.
         Settings {
             SettingsView()
+                .preferredColorScheme(.dark)
+                .tint(.white)
+                .focusEffectDisabled()
         }
     }
 }
 
-/// Edit › Undo Cleaning (⌘Z): the same as the back button. No Redo: cleaning again is a new drop.
+/// Edit › Undo Cleaning (⌘Z) and Clear List (⌘⌫). No Redo: cleaning again is a new drop.
 struct UndoCommands: Commands {
     @ObservedObject var model = AppModel.shared
     var body: some Commands {
@@ -40,20 +41,32 @@ struct UndoCommands: Commands {
             Button(t("undo.menu")) { model.undo() }
                 .keyboardShortcut("z")
                 .disabled(!model.canUndo)
+            Divider()
+            Button(t("statusBar.clear")) { model.clear() }
+                .keyboardShortcut(.delete, modifiers: .command)
+                .disabled(!model.hasFiles || model.isBusy || model.restoring)
         }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Studio Matte: one dark theme for the window, sheets, alerts, menus and open panels.
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         LaunchTrace.mark("didFinishLaunching")
         MainActor.assumeIsolated {
             Snapshots.startIfRequested()
             // ExifTool (Perl) is started once the window is up, so launching never waits for it.
             DispatchQueue.main.async { AppModel.shared.warmUp() }
+            #if DEBUG
             if let p = ProcessInfo.processInfo.environment["EXIF_OPEN"] {
-                AppModel.shared.add(p.split(separator: ":").map { URL(fileURLWithPath: String($0)) })
+                let sep: Character = p.contains("\n") ? "\n" : ":"
+                AppModel.shared.add(p.split(separator: sep).map { URL(fileURLWithPath: String($0)) })
             }
+            #endif
         }
     }
 
@@ -63,6 +76,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            let model = AppModel.shared
+            guard model.isBusy || model.restoring else { return .terminateNow }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = model.restoring ? "Exif is restoring files" : "Exif is still cleaning files"
+            alert.informativeText = model.restoring
+                ? "Quitting now may leave some files unrestored."
+                : "Wait for cleaning to finish, or use Panic to stop and put every file back."
+            alert.addButton(withTitle: "Wait")
+            alert.addButton(withTitle: "Quit Anyway")
+            if alert.runModal() == .alertSecondButtonReturn {
+                return .terminateNow
+            }
+            // If triggered by closing the last window, bring it back so the user can monitor progress.
+            if !NSApp.windows.contains(where: \.isVisible) {
+                NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+            }
+            return .terminateCancel
+        }
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated { AppModel.shared.shutdown() }
